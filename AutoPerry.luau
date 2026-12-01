@@ -50,7 +50,7 @@ local DEFAULT_CFG = {
     MinMovingSpeed = 1,
     MaxPlayerAccel = 3500,
     FreshWindow = 0.04,
-    AutoReady = true,
+    AutoReady = false,
     AutoReadyPos = Vector3.new(568.2, 284.7, -784.5),
     AutoReadyRate = 0.1,
     AutoReadyClamp = 1e6,
@@ -330,37 +330,58 @@ local function registerBall(state)
     return entry
 end
 
+local SLICE = 0.003
+
+local function scanList(list, add)
+    local t0 = os.clock()
+    for i = 1, #list do
+        if not alive() then return end
+        if os.clock() - t0 > SLICE then
+            task.wait()
+            t0 = os.clock()
+        end
+        add(list[i])
+    end
+end
+
 local function scanRegistry(allowDeep)
     local found = {}
     local seen = {}
     local function add(item)
-        if typeof(item) == "Instance" and not seen[item] and item:IsA("ModuleScript") and item.Name:match("lBall") then
+        if typeof(item) ~= "Instance" or seen[item] then return end
+        local ok, isMatch = pcall(function()
+            return item.ClassName == "ModuleScript" and item.Name:match("lBall") ~= nil
+        end)
+        if ok and isMatch then
             seen[item] = true
             table.insert(found, item)
         end
     end
     pcall(function()
-        if getloadedmodules then
-            for _, item in ipairs(getloadedmodules()) do add(item) end
-        end
-    end)
-    if #found > 0 then return found end
-    pcall(function()
         if getnilinstances then
-            for _, item in ipairs(getnilinstances()) do add(item) end
+            local list = getnilinstances()
+            if type(list) == "table" then
+                scanList(list, add)
+            end
         end
     end)
     if #found > 0 or not allowDeep then return found end
     pcall(function()
+        if getloadedmodules then
+            local list = getloadedmodules()
+            if type(list) == "table" then
+                scanList(list, add)
+            end
+        end
+    end)
+    if #found > 0 then return found end
+    pcall(function()
         local roots = { ReplicatedFirst, ReplicatedStorage, LocalPlayer:FindFirstChild("PlayerScripts") }
         for _, root in ipairs(roots) do
-            local n = 0
-            for _, item in ipairs(root:GetDescendants()) do
-                n = n + 1
-                if n % 150 == 0 then task.wait() end
-                add(item)
+            if root then
+                scanList(root:GetDescendants(), add)
+                if #found > 0 then break end
             end
-            if #found > 0 then break end
         end
     end)
     return found
@@ -805,10 +826,16 @@ local function onRender(state)
 end
 
 local hooked = false
+local triedModules = setmetatable({}, {__mode = "k"})
 local function installHook(allowDeep)
     if hooked then return true end
-    for _, candidate in pairs(scanRegistry(allowDeep)) do
-        if candidate:IsA("ModuleScript") and candidate.Name:match("lBall") then
+    local list = scanRegistry(allowDeep)
+    for _, candidate in ipairs(list) do
+        if not alive() or hooked then return hooked end
+        local tries = triedModules[candidate] or 0
+        if tries < 3 then
+            triedModules[candidate] = tries + 1
+            task.wait()
             local ok, module = pcall(require, candidate)
             if ok then
                 local target = findRenderTable(module)
@@ -830,13 +857,13 @@ local function installHook(allowDeep)
     return false
 end
 task.spawn(function()
-    task.wait(2)
+    task.wait(3)
     local attempts = 0
     while alive() and not hooked do
         attempts = attempts + 1
-        local allowDeep = attempts == 1 or attempts % 5 == 0
+        local allowDeep = attempts % 4 == 0
         pcall(installHook, allowDeep)
-        task.wait(cfg.RegistryRescanInterval)
+        task.wait(math.max(5, cfg.RegistryRescanInterval))
     end
 end)
 
