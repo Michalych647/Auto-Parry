@@ -67,6 +67,7 @@ local DEFAULT_CFG = {
     CooldownAware   = true,
     CurveRadiusBoost = 1.35,
     CurveThreshold   = 800,
+    DontParryIfYouInAbility = true,
 }
 local cfg = table.clone(DEFAULT_CFG)
 _G.DB = cfg
@@ -162,6 +163,65 @@ task.spawn(function()
 	end
 end)
 
+local AbilityDefensive = {}
+local AbilityActive = {}
+local AbilityWords = { "deflect", "dodge" }
+
+local function abilityContainsWord(text)
+    text = text:lower()
+    for _, w in AbilityWords do
+        if text:find(w, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+task.spawn(function()
+    pcall(function()
+        local Actions = require(ReplicatedStorage:WaitForChild("Actions"))
+        local AbilityData = require(ReplicatedStorage:WaitForChild("DataBins"):WaitForChild("AbilityData"))
+        local Modules = ReplicatedStorage:WaitForChild("AbilityModules")
+
+        for _, module in Modules:GetChildren() do
+            if module:IsA("ModuleScript") and module.Name:sub(1, 1) ~= "_" then
+                local ok, src = pcall(decompile, module)
+                if ok and type(src) == "string" and abilityContainsWord(src) then
+                    AbilityDefensive[module.Name] = true
+                end
+            end
+        end
+
+        local function getTime(name)
+            local data = AbilityData[name]
+            if not data then
+                return 0
+            end
+            return data.ActiveTime or data.Duration or 0
+        end
+
+        local abilityConn = Actions.ABILITY_COOLDOWN:Connect(function(name)
+            if not AbilityDefensive[name] then
+                return
+            end
+            local token = {}
+            AbilityActive[name] = token
+            task.delay(getTime(name), function()
+                if AbilityActive[name] == token then
+                    AbilityActive[name] = nil
+                end
+            end)
+        end)
+        connections[#connections + 1] = abilityConn
+    end)
+end)
+
+connections[#connections + 1] = LocalPlayer.CharacterAdded:Connect(function()
+    for name in AbilityActive do
+        AbilityActive[name] = nil
+    end
+end)
+
 local cdButton      = nil
 local suppressArmed = false
 local cdScanAcc     = 0
@@ -221,6 +281,7 @@ local function fireDeflect(sig)
     pcall(function() sig:Fire() end)
 end
 local function click()
+    if cfg.DontParryIfYouInAbility and next(AbilityActive) ~= nil then return end
     local now = os.clock()
     if now - lastClick < cfg.MinClickInterval then return end
     local sig = resolveDeflect()
