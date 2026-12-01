@@ -22,12 +22,12 @@ local DEFAULT_CFG = {
     MinClickInterval = 0.04,
     ClickTaps = 1,
     BlockClickOnScreen = true,
-    StaticPingValue = 0.04,
+    StaticPingValue = 0.07,
     BaseHitRadius = 14.5,
-    MaxHitRadius = 75,
-    Horizon = 0.35,
+    MaxHitRadius = 110,
+    Horizon = 0.5,
     SimRate = 120,
-    CatchMargin = 0.001,
+    CatchMargin = 0.015,
     FarCutoffMargin = 1,
     AccelSmooth = 0.45,
     AccelMax = 500000,
@@ -55,7 +55,7 @@ local DEFAULT_CFG = {
     AutoReadyRate = 0.1,
     AutoReadyClamp = 1e6,
     DecideRate = 0.0,
-    OccludeCheck = false,
+    OccludeCheck = true,
     ContactMult = 1.05,
     PredictiveSafetyNet = false,
     DirectParry = false,
@@ -248,6 +248,7 @@ local function newTracker()
         bpx = 0, bpy = 0, bpz = 0,
         ClashUntil = nil, ParryLock = nil, LastFire = nil,
         InstantDeflectLock = nil, _wasNotMine = true,
+        Occluded = false,
     }
 end
 
@@ -503,6 +504,7 @@ local gPlayerX = 0
 local gPlayerY = 0
 local gPlayerZ = 0
 local gPlayerSeeded = false
+local gBlocked = false
 
 local function decideStep()
     local character = LocalPlayer.Character
@@ -599,7 +601,7 @@ local function decideStep()
                     b.Dist = dist0
                     b.Radial = radial
                     b.Approaching = radial > 0.01
-                    b.Confirmed = (ht ~= nil) and checkTrajectoryIntersection(bx, by, bz, b.vx, b.vy, b.vz, ppx, ppy, ppz)
+                    b.Confirmed = (ht ~= nil)
                     b.CloseFlag = (dist0 <= 15 and radial > 0.01)
                                     or (cfg.ClashSpam and dist0 <= cfg.ClashRadius + 3)
                     b.Contact = dist0 <= baseR * cfg.ContactMult
@@ -634,7 +636,63 @@ local function decideStep()
 
     gBest, gAnyClose, gCloseVel = best, anyClose, closeVel
 end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+local rayIgnore = {}
+
+local function rayBlocked(b)
+    if b.Dist <= cfg.FaceToFaceOverrideRange then return false end
+    local character = LocalPlayer.Character
+    if not character then return false end
+    local origin = Vector3.new(b.bpx, b.bpy, b.bpz)
+    local target = Vector3.new(gPlayerX, gPlayerY, gPlayerZ)
+    local dir = target - origin
+    if dir.Magnitude < 0.5 then return false end
+    table.clear(rayIgnore)
+    rayIgnore[1] = character
+    if b.Object then rayIgnore[2] = b.Object end
+    for _ = 1, 4 do
+        rayParams.FilterDescendantsInstances = rayIgnore
+        local res = workspace:Raycast(origin, dir, rayParams)
+        if not res then return false end
+        local inst = res.Instance
+        local solid = inst.CanCollide
+        if solid then
+            local model = inst:FindFirstAncestorOfClass("Model")
+            if model and model:FindFirstChildOfClass("Humanoid") then
+                solid = false
+            end
+        end
+        if solid then return true end
+        rayIgnore[#rayIgnore + 1] = inst
+        origin = res.Position + dir.Unit * 0.05
+        dir = target - origin
+        if dir.Magnitude < 0.5 then return false end
+    end
+    return false
+end
+
+local function updateOcclusion()
+    if not cfg.OccludeCheck then
+        gBlocked = false
+        return
+    end
+    local total, clear = 0, 0
+    for _, b in pairs(Balls) do
+        if b.Target == LocalPlayer and b.Object and b.Object.Parent and (b == gBest or b.CloseFlag) then
+            total = total + 1
+            local blocked = rayBlocked(b)
+            b.Occluded = blocked
+            if not blocked then clear = clear + 1 end
+        end
+    end
+    gBlocked = total > 0 and clear == 0
+end
+
 local function fireStep()
+    if cfg.OccludeCheck and gBlocked then return end
     local now = os.clock()
     local best = gBest
     local atContact = best and best.Contact
@@ -720,6 +778,7 @@ local function driver()
         mo.head, mo.count = 0, 0
         mo.ax, mo.ay, mo.az, mo.amag, mo.speed = 0,0,0,0,0
         gBest, gAnyClose, gCloseVel = nil, false, 0
+        gBlocked = false
         gPlayerSeeded = false
         suppressArmed = false
     end
@@ -733,6 +792,7 @@ local function driver()
     end
     if not mine then
         gBest, gAnyClose, gCloseVel = nil, false, 0
+        gBlocked = false
         mo.head, mo.count = 0, 0
         mo.ax, mo.ay, mo.az, mo.amag = 0, 0, 0, 0
         return
@@ -755,6 +815,7 @@ local function driver()
         pcall(decideStep)
     end
 
+    pcall(updateOcclusion)
     pcall(fireStep)
 end
 connections[#connections + 1] = RunService.Heartbeat:Connect(driver)
@@ -762,6 +823,7 @@ connections[#connections + 1] = RunService.Heartbeat:Connect(driver)
 local spamLast = -1e9
 local function spamDriver()
     if not alive() or not cfg.AutoSpam then return end
+    if cfg.OccludeCheck and gBlocked then return end
     if not gAnyClose and not gBest then return end
     local now = os.clock()
     if now - spamLast < math.max(cfg.AutoSpamRate, cfg.MinClickInterval) then return end
@@ -827,43 +889,75 @@ end
 
 local hooked = false
 local triedModules = setmetatable({}, {__mode = "k"})
+local cachedCandidates = nil
+
+local function tryHookModule(candidate)
+    local ok, module = pcall(require, candidate)
+    if not ok then return false end
+    local target = findRenderTable(module)
+    if target and type(target.Render) == "function" then
+        if not _G.__DeathBallBaseRender then
+            _G.__DeathBallBaseRender = target.Render
+        end
+        local baseRender = _G.__DeathBallBaseRender
+        target.Render = function(state)
+            pcall(onRender, state)
+            return baseRender(state)
+        end
+        return true
+    end
+    return false
+end
+
 local function installHook(allowDeep)
     if hooked then return true end
-    local list = scanRegistry(allowDeep)
+    local list = cachedCandidates
+    if not list or #list == 0 then
+        list = scanRegistry(allowDeep)
+        cachedCandidates = list
+    end
+    local pending = false
     for _, candidate in ipairs(list) do
         if not alive() or hooked then return hooked end
         local tries = triedModules[candidate] or 0
         if tries < 3 then
+            pending = true
             triedModules[candidate] = tries + 1
-            task.wait()
-            local ok, module = pcall(require, candidate)
-            if ok then
-                local target = findRenderTable(module)
-                if target and type(target.Render) == "function" then
-                    if not _G.__DeathBallBaseRender then
-                        _G.__DeathBallBaseRender = target.Render
-                    end
-                    local baseRender = _G.__DeathBallBaseRender
-                    target.Render = function(state)
-                        pcall(onRender, state)
-                        return baseRender(state)
-                    end
-                    hooked = true
-                    return true
-                end
+            task.wait(0.1)
+            if tryHookModule(candidate) then
+                hooked = true
+                cachedCandidates = nil
+                return true
             end
         end
     end
+    if not pending then
+        cachedCandidates = nil
+    end
     return false
 end
+
 task.spawn(function()
+    task.wait(3)
+    while alive() do
+        local ch = LocalPlayer.Character
+        if ch and ch:FindFirstChildWhichIsA("Humanoid") and LocalPlayer:FindFirstChildOfClass("PlayerGui") then
+            break
+        end
+        task.wait(0.5)
+    end
     task.wait(3)
     local attempts = 0
     while alive() and not hooked do
         attempts = attempts + 1
         local allowDeep = attempts % 4 == 0
         pcall(installHook, allowDeep)
-        task.wait(math.max(5, cfg.RegistryRescanInterval))
+        if hooked then break end
+        if attempts <= 8 then
+            task.wait(math.max(5, cfg.RegistryRescanInterval))
+        else
+            task.wait(15)
+        end
     end
 end)
 
